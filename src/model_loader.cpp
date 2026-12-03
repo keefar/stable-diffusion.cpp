@@ -1004,12 +1004,13 @@ size_t ModelLoader::mmap_required_alignment(ggml_type type, bool device_buffer) 
     // offset, and Metal wants a device-address-space offset aligned to the data type the kernel reads
     // (setBuffer(_:offset:index:)). ggml-metal's matrix kernels read F16 and BF16 weights as half4x4 and
     // bfloat4x4 (kernel_mul_mm_*, kernels/dequantize.h dequantize_f16 / dequantize_bf16) or half4 and
-    // bfloat4 (kernel_mul_mv_*_4, kernel_mul_mv_ext_*), F32 weights as float4x4 / float4. MSL specification
-    // table 2.5: half4, half4x4, bfloat4 align to 8 bytes, float4 and float4x4 to 16 (ggml cites the same
-    // table in mul_mm.metal). An F16 tensor at 2 mod 4 computes garbage (tools/mmap-align-check).
+    // bfloat4 (kernel_mul_mv_*_4, kernel_mul_mv_ext_*); MSL specification table 2.5 aligns them to 8 bytes
+    // (ggml cites the same table in mul_mm.metal). An F16 weight at 2 mod 4 computes garbage; measured on
+    // an Apple M5 (tools/mmap-align-check --gpu), F16 at 4 mod 8 reads right, so 8 is the spec's margin.
+    // F32 keeps its element size: the spec's 16 for float4 would copy the per-row scales of INT8 ConvRot
+    // files (8 mod 16, read as scalars by the nnc kernels; Qwen Image 2.1: 192 tensors, peak footprint
+    // +70..130 MB) while F32 weights at 4, 8 and 12 mod 16 measured right in both matrix kernel families.
     switch (type) {
-        case GGML_TYPE_F32:
-            return 16;
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
             return 8;
