@@ -994,6 +994,30 @@ void ModelLoader::process_model_files(bool enable_mmap, bool writable_mmap) {
     model_files_processed = true;
 }
 
+size_t ModelLoader::mmap_required_alignment(ggml_type type, bool device_buffer) {
+    // CPU buffer over the mapping: the element size, so typed reads are aligned (4 for block types).
+    size_t element = ggml_is_quantized(type) ? 4 : ggml_type_size(type);
+    if (!device_buffer) {
+        return element;
+    }
+    // A GPU device buffer over the mapping (Metal): the kernel reads the tensor at buffer offset + tensor
+    // offset, and Metal wants a device-address-space offset aligned to the data type the kernel reads
+    // (setBuffer(_:offset:index:)). ggml-metal's matrix kernels read F16 and BF16 weights as half4x4 and
+    // bfloat4x4 (kernel_mul_mm_*, kernels/dequantize.h dequantize_f16 / dequantize_bf16) or half4 and
+    // bfloat4 (kernel_mul_mv_*_4, kernel_mul_mv_ext_*), F32 weights as float4x4 / float4. MSL specification
+    // table 2.5: half4, half4x4, bfloat4 align to 8 bytes, float4 and float4x4 to 16 (ggml cites the same
+    // table in mul_mm.metal). An F16 tensor at 2 mod 4 computes garbage (tools/mmap-align-check).
+    switch (type) {
+        case GGML_TYPE_F32:
+            return 16;
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+            return 8;
+        default:
+            return element;
+    }
+}
+
 std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggml_tensor*>& tensors,
                                                        std::set<std::string> ignore_tensors,
                                                        bool writable_mmap,
@@ -1101,11 +1125,12 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
                 continue;
             }
 
-            // A tensor whose file offset is not a multiple of its element size cannot be
-            // read in place (a Metal buffer over the mapping computes garbage).
+            // A tensor whose file offset does not meet the alignment its readers need cannot be
+            // read in place (a Metal buffer over the mapping computes garbage,
+            // and SDXL 1.0 Base, whose F16 tensors mostly start at 2 mod 4).
             // Leave it to load_tensors, which copies it into an aligned buffer. The safetensors
             // spec only pads the header to 8 bytes and sets no alignment per tensor.
-            size_t required_align = ggml_is_quantized(tensor_storage.type) ? 4 : ggml_type_size(tensor_storage.type);
+            size_t required_align = mmap_required_alignment(tensor_storage.type, device != nullptr);
             if (required_align > 1 && tensor_offset % required_align != 0) {
                 misaligned_tensors++;
                 continue;
@@ -1124,8 +1149,8 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
         }
 
         if (misaligned_tensors > 0) {
-            LOG_WARN("mmap: %zu tensors of '%s' are not aligned to their element size, they are copied instead of mapped",
-                     misaligned_tensors, fdata.path.c_str());
+            LOG_WARN("mmap: %zu tensors of '%s' are not aligned for in-place reads on %s, they are copied instead of mapped",
+                     misaligned_tensors, fdata.path.c_str(), device != nullptr ? ggml_backend_dev_name(device) : "CPU");
         }
 
         if (file_mapped_bytes > 0) {
