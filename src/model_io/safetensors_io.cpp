@@ -599,9 +599,27 @@ bool SafetensorsStreamingWriter::write_metadata(const std::string& file_path,
     data_start_ = 0;
     file_size_  = 0;
 
-    nlohmann::ordered_json header = nlohmann::ordered_json::object();
-    uint64_t data_offset          = 0;
+    // Lay the data out by element size, largest first, as the safetensors reference writer does.
+    // With the header padded to a multiple of 8 bytes below, every tensor then starts at a
+    // multiple of its element size, so a loader that maps the file can read it in place.
+    auto element_size = [](const TensorWritePlan& plan) -> size_t {
+        return ggml_type_size(plan.type) / ggml_blck_size(plan.type);
+    };
+    std::vector<size_t> layout(tensors.size());
+    for (size_t i = 0; i < layout.size(); i++) {
+        layout[i] = i;
+    }
+    std::stable_sort(layout.begin(), layout.end(), [&](size_t a, size_t b) {
+        return element_size(tensors[a]) > element_size(tensors[b]);
+    });
+    uint64_t data_offset = 0;
     tensor_offsets_.resize(tensors.size());
+    for (size_t i : layout) {
+        tensor_offsets_[i] = data_offset;
+        data_offset += tensors[i].nbytes();
+    }
+
+    nlohmann::ordered_json header = nlohmann::ordered_json::object();
     for (size_t i = 0; i < tensors.size(); i++) {
         const TensorWritePlan& plan = tensors[i];
         std::string dtype;
@@ -622,17 +640,17 @@ bool SafetensorsStreamingWriter::write_metadata(const std::string& file_path,
         json_tensor_info["shape"] = shape;
 
         nlohmann::ordered_json data_offsets = nlohmann::ordered_json::array();
-        data_offsets.push_back(data_offset);
-        data_offsets.push_back(data_offset + plan.nbytes());
+        data_offsets.push_back(tensor_offsets_[i]);
+        data_offsets.push_back(tensor_offsets_[i] + plan.nbytes());
         json_tensor_info["data_offsets"] = data_offsets;
 
-        header[plan.name]  = json_tensor_info;
-        tensor_offsets_[i] = data_offset;
-        data_offset += plan.nbytes();
+        header[plan.name] = json_tensor_info;
     }
 
-    const std::string header_str = header.dump();
-    data_start_                  = ST_HEADER_SIZE_LEN + header_str.size();
+    std::string header_str = header.dump();
+    // The safetensors format pads the header with spaces to a multiple of 8 bytes.
+    header_str.append((8 - (ST_HEADER_SIZE_LEN + header_str.size()) % 8) % 8, ' ');
+    data_start_ = ST_HEADER_SIZE_LEN + header_str.size();
 
     LOG_INFO("trying to save tensors to %s", file_path.c_str());
     std::ofstream file(fs::u8path(file_path), std::ios::binary | std::ios::trunc);
